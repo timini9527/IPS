@@ -1,0 +1,119 @@
+name: instabox-node-keeper
+
+# Keeps box-0f3178 running, xray up and its port published without any of your
+# own machines staying on. GitHub's cron is the outside tick.
+#
+# Setup (once):
+#   1. Repo -> Settings -> Secrets and variables -> Actions -> New repository secret
+#        INSTABOX_API_KEY = ibk_...   (scopes: machines:read,machines:write)
+#   2. Put this file at .github/workflows/instabox-node-keeper.yml
+#   3. Actions tab -> instabox-node-keeper -> Run workflow (verify once)
+#
+# GitHub cron is best-effort and can lag 5-15 min, so the 120-minute free-plan
+# stop is recycled at minute 95, not 110.
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: instabox-node-keeper
+  cancel-in-progress: false
+
+env:
+  INSTABOX_API_KEY: ${{ secrets.INSTABOX_API_KEY }}
+  BOX: box-0f3178
+  HOST: 10086-agq3vqamchphu3mkpu2kbh2ltq.instabox.tech
+  PORT: "10086"
+  RECYCLE_AT: "95"
+  DO_NOT_TRACK: "1"
+  INSTABOX_NO_UPDATE_CHECK: "1"
+  INSTABOX_NO_TELEMETRY: "1"
+
+jobs:
+  keep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: install instabox CLI
+        run: |
+          npm install -g instabox
+          instabox whoami
+
+      - name: read state
+        id: st
+        run: |
+          for i in 1 2 3 4 5; do
+            if instabox get "$BOX" --json > /tmp/box.json 2>/tmp/err; then break; fi
+            echo "retry $i: $(cat /tmp/err)"; sleep 4
+          done
+          python3 -c '
+          import json
+          d = json.load(open("/tmp/box.json"))
+          print("state=" + str(d.get("state")))
+          print("started=" + str(d.get("runStartedAt")))
+          ' >> "$GITHUB_OUTPUT"
+          cat "$GITHUB_OUTPUT"
+
+      - name: start or resume if needed
+        run: |
+          s="${{ steps.st.outputs.state }}"
+          echo "state=$s"
+          case "$s" in
+            running) ;;
+            suspended|paused|pausing) instabox resume "$BOX" ;;
+            stopped|stopping|cooldown) instabox start "$BOX" ;;
+            *) echo "transitional or unknown: $s" ;;
+          esac
+
+      - name: recycle the 120-minute clock
+        run: |
+          s="${{ steps.st.outputs.state }}"
+          started="${{ steps.st.outputs.started }}"
+          if [ "$s" != "running" ] || [ -z "$started" ] || [ "$started" = "None" ]; then exit 0; fi
+          runmin=$(( ( $(date -u +%s) - $(date -u -d "$started" +%s) ) / 60 ))
+          echo "runMinutes=$runmin recycleAt=$RECYCLE_AT"
+          if [ "$runmin" -ge "$RECYCLE_AT" ]; then
+            instabox suspend "$BOX" || true
+            sleep 8
+            instabox resume "$BOX" || true
+          fi
+
+      - name: wait ready
+        run: |
+          for i in $(seq 1 30); do
+            sleep 5
+            st=$(instabox get "$BOX" --json 2>/dev/null \
+              | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d.get("state"),(d.get("runtime") or {}).get("ready"))' 2>/dev/null || true)
+            echo "  poll $i: $st"
+            [ "$st" = "running True" ] && exit 0
+          done
+          echo "not ready within 150s"; exit 1
+
+      - name: keep xray and the port alive inside the box
+        run: |
+          cat > /tmp/remote.sh <<'EOS'
+          set -u
+          D=/data/workspace/node
+          sudo systemctl is-active --quiet ibx-ray.service || sudo systemctl restart ibx-ray.service || true
+          sudo systemctl is-enabled --quiet ibx-watch.timer 2>/dev/null || sudo systemctl enable --now ibx-watch.timer || true
+          pgrep -af 'xray run' | head -2
+          instabox-port list 2>/dev/null | grep -q '"port": 10086' || instabox-port publish 10086 --name ray || true
+          curl -s -o /dev/null -w 'ws=%{http_code}\n' --http1.1 --max-time 12 \
+            -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' \
+            -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' \
+            "https://10086-agq3vqamchphu3mkpu2kbh2ltq.instabox.tech/ray"
+          EOS
+          b64=$(base64 -w0 /tmp/remote.sh)
+          out=""
+          for i in 1 2 3 4; do
+            if out=$(instabox ssh "$BOX" -- "echo $b64 | base64 -d | bash" 2>&1); then break; fi
+            echo "ssh retry $i: $out"; sleep 10
+          done
+          echo "$out"
+          echo "$out" | grep -q 'ws=101' && echo "NODE OK" || { echo "NODE WARN"; exit 1; }
